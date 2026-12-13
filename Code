@@ -1,0 +1,1425 @@
+# 1. Imports and paths. Only SN_name comes from a previous cell.
+
+import os
+from time import monotonic
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from scipy.interpolate import make_smoothing_spline
+from scipy.stats import norm
+from astropy.stats import sigma_clipped_stats
+
+SN_name = "SN2026aaiv" 
+
+# Clear previous results so a failed run cannot reuse
+# another target's summary.
+
+summary_df = supplementary_mc_summary_df = all_mc_samples_df = None
+
+
+# ============================================================
+# 1. INPUT AND OUTPUT DIRECTORIES
+# ============================================================
+
+if (
+    "SN_name" not in globals()
+    or not isinstance(SN_name, str)
+    or not SN_name.strip()
+):
+    raise ValueError(
+        "Run your earlier cell that defines SN_name first."
+    )
+
+
+catalogue_root = (
+    "/Users/harshitasmac/GROWTH INDIA/"
+    "Image Subtracted LCs"
+)
+
+
+# Automatically select the current supernova's directory.
+
+save_dir = os.path.join(
+    catalogue_root,
+    SN_name
+)
+
+
+# Input fitting CSV.
+
+fitting_csv = os.path.join(
+    save_dir,
+    f"{SN_name}_fitting.csv"
+)
+
+
+# Output directory for all fitting results.
+
+output_dir = os.path.join(
+    save_dir,
+    f"{SN_name}_lightcurve_fit_results"
+)
+
+
+# ============================================================
+# FITTING AND MONTE CARLO SETTINGS
+# ============================================================
+
+N_MC = 100_000
+
+HALF_WINDOW = 7.0
+
+rng = np.random.default_rng()
+
+SAVED_PNG_FILES = []
+
+
+print("Target:", SN_name)
+print("Reading:", fitting_csv)
+print("Saving to:", output_dir)
+
+
+# ============================================================
+# READ THE FITTING CSV
+# ============================================================
+
+df_fit = pd.read_csv(fitting_csv)
+
+
+required = [
+    "jd",
+    "filter",
+    "mag",
+    "mag_err"
+]
+
+
+missing = [
+    c for c in required
+    if c not in df_fit.columns
+]
+
+
+if missing:
+    raise ValueError(
+        f"Missing columns in the fitting CSV: {missing}"
+    )
+
+
+filters = (
+    df_fit["filter"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
+)
+
+
+bands = [
+    b for b in ("g", "r", "i")
+    if (filters == b).any()
+]
+
+
+if not bands:
+    raise ValueError(
+        "No g, r or i data found in the fitting CSV."
+    )
+
+
+os.makedirs(output_dir, exist_ok=True)
+
+
+# ============================================================
+# 2. PLOTTING HELPER FUNCTIONS
+# ============================================================
+
+def show_plot(fig, band, suffix=None):
+
+    fig.tight_layout()
+
+    if suffix:
+
+        path = os.path.join(
+            output_dir,
+            f"{SN_name}_{band}_{suffix}.png"
+        )
+
+        fig.savefig(
+            path,
+            dpi=200,
+            bbox_inches="tight"
+        )
+
+        SAVED_PNG_FILES.append(path)
+
+    plt.show()
+
+    plt.close(fig)
+
+
+# ------------------------------------------------------------
+# Monte Carlo histogram plotting function
+# ------------------------------------------------------------
+
+def plot_histogram(
+    values,
+    band,
+    label,
+    suffix,
+    nominal,
+    mean
+):
+
+    values = values[np.isfinite(values)]
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+
+    if len(values):
+
+        # Display central 99% of the distribution.
+        # All finite values are retained for analysis.
+
+        low, high = np.percentile(
+            values,
+            [0.5, 99.5]
+        )
+
+        visible = values[
+            (values >= low)
+            & (values <= high)
+        ]
+
+        ax.hist(
+            visible,
+            bins=40,
+            edgecolor="black",
+            alpha=0.75
+        )
+
+        # Original spline result.
+
+        if np.isfinite(nominal):
+
+            ax.axvline(
+                nominal,
+                color="red",
+                ls="--",
+                label=f"Fit = {nominal:.5f}"
+            )
+
+        # Sigma-clipped Monte Carlo mean.
+
+        if np.isfinite(mean):
+
+            ax.axvline(
+                mean,
+                color="blue",
+                ls=":",
+                label=f"MC mean = {mean:.5f}"
+            )
+
+        if np.isfinite(nominal) or np.isfinite(mean):
+
+            ax.legend()
+
+    else:
+
+        ax.text(
+            0.5,
+            0.5,
+            "No valid measurements",
+            ha="center",
+            transform=ax.transAxes
+        )
+
+    ax.set(
+        xlabel=label,
+        ylabel="Count (central 99% shown)",
+        title=f"{SN_name}  {band}"
+    )
+
+    show_plot(fig, band, suffix)
+
+
+# ------------------------------------------------------------
+# Calculate the observation gap around a fitted date.
+# ------------------------------------------------------------
+
+def bracketing_gap(jd, date):
+
+    if date < jd[0] or date > jd[-1]:
+
+        return np.nan
+
+    return float(
+        jd[jd >= date][0]
+        - jd[jd <= date][-1]
+    )
+
+
+# ============================================================
+# 3. WEIGHTED SPLINE FITTING FUNCTION
+# ============================================================
+
+def fit_band(band):
+
+    # --------------------------------------------------------
+    # Extract observations for the current filter.
+    # --------------------------------------------------------
+
+    cols = [
+        "jd",
+        "mag",
+        "mag_err"
+    ]
+
+    data = df_fit.loc[
+        filters == band,
+        cols
+    ].apply(
+        pd.to_numeric,
+        errors="coerce"
+    )
+
+    original_count = len(data)
+
+
+    # Remove rows containing non-finite required values.
+
+    data = (
+        data.replace(
+            [np.inf, -np.inf],
+            np.nan
+        )
+        .dropna()
+        .sort_values("jd")
+    )
+
+    removed = original_count - len(data)
+
+
+    jd, mag, err = data.to_numpy(
+        dtype=float
+    ).T
+
+
+    print(
+        f"\n{band} band: {len(jd)} observations, "
+        f"{removed} non-finite rows removed."
+    )
+
+
+    # --------------------------------------------------------
+    # Validate magnitude uncertainties.
+    # --------------------------------------------------------
+
+    if np.any(err <= 0):
+
+        raise ValueError(
+            f"{band}: check mag_err at JD {jd[err <= 0]}"
+        )
+
+
+    # Obtain distinct observing dates.
+    # Exact duplicate JDs are handled during fitting.
+
+    dates, group = np.unique(
+        jd,
+        return_inverse=True
+    )
+
+
+    if len(dates) < 5:
+
+        raise ValueError(
+            f"{band}: the spline needs at least "
+            "five distinct JDs."
+        )
+
+
+    # --------------------------------------------------------
+    # Identify the brightest observed point.
+    # --------------------------------------------------------
+
+    # Smaller magnitude means greater brightness.
+
+    centre = jd[np.argmin(mag)]
+
+
+    if centre == jd[0] or centre == jd[-1]:
+
+        raise ValueError(
+            f"{band}: brightest observation is at "
+            "the first or last JD."
+        )
+
+
+    # --------------------------------------------------------
+    # Construct the fixed +/-7 day peak-search window.
+    # --------------------------------------------------------
+
+    start = max(
+        jd[0],
+        centre - HALF_WINDOW
+    )
+
+    end = min(
+        jd[-1],
+        centre + HALF_WINDOW
+    )
+
+
+    # Search for the peak using 2000 grid points.
+
+    grid = np.linspace(
+        start,
+        end,
+        2000
+    )
+
+
+    # Separate grid for plotting the complete light curve.
+
+    fine_jd = np.linspace(
+        jd[0],
+        jd[-1],
+        1000
+    )
+
+
+    # Shift the time origin for numerical calculations.
+    # All final dates are still reported in JD.
+
+    origin = jd[0]
+
+    x = dates - origin
+
+    peak_x = grid - origin
+
+
+    print(
+        f"Peak search from JD {start:.5f} "
+        f"to {end:.5f}"
+    )
+
+
+    # ========================================================
+    # CALCULATE SPLINE WEIGHTS
+    # ========================================================
+
+    # Normalised inverse-variance weighting.
+
+    weights = (
+        np.median(err) / err
+    ) ** 2
+
+
+    if (
+        not np.isfinite(weights).all()
+        or np.any(weights <= 0)
+    ):
+
+        raise ValueError(
+            f"{band}: invalid weights. Check mag_err."
+        )
+
+
+    # Combined weights for observations with identical JDs.
+
+    total_weights = np.bincount(
+        group,
+        weights=weights
+    )
+
+
+    # ========================================================
+    # AUTOMATIC WEIGHTED CUBIC SPLINE USING GCV
+    # ========================================================
+
+    def measure(values):
+
+        # Combine observations having exactly the same JD
+        # using their inverse-variance weighted mean.
+
+        if len(dates) < len(jd):
+
+            values = (
+                np.bincount(
+                    group,
+                    weights=weights * values
+                )
+                / total_weights
+            )
+
+
+        # ----------------------------------------------------
+        # AUTOMATIC SMOOTHING PARAMETER SELECTION
+        # ----------------------------------------------------
+
+        # lam=None instructs SciPy to determine the
+        # smoothing parameter using Generalized
+        # Cross-Validation (GCV).
+
+        curve = make_smoothing_spline(
+            x,
+            values,
+            w=total_weights,
+            lam=None
+        )
+
+
+        # Evaluate the fitted curve inside the peak window.
+
+        fitted = curve(peak_x)
+
+
+        if not np.isfinite(fitted).all():
+
+            raise ValueError(
+                "Invalid fitted magnitudes in the peak window."
+            )
+
+
+        # ----------------------------------------------------
+        # FIND PEAK JD AND PEAK MAGNITUDE
+        # ----------------------------------------------------
+
+        pos = int(np.argmin(fitted))
+
+        t_peak = grid[pos]
+
+        m_peak = fitted[pos]
+
+
+        # ----------------------------------------------------
+        # FIND MAGNITUDE 15 DAYS AFTER MAXIMUM
+        # ----------------------------------------------------
+
+        day15 = t_peak + 15.0
+
+        m15 = np.nan
+
+
+        # Prevent extrapolation beyond the observed dates.
+
+        if day15 <= jd[-1]:
+
+            m15 = float(
+                curve(day15 - origin)
+            )
+
+            if not np.isfinite(m15):
+
+                raise ValueError(
+                    "Invalid fitted magnitude at day 15."
+                )
+
+
+        # ----------------------------------------------------
+        # CALCULATE DELTA M15
+        # ----------------------------------------------------
+
+        return curve, (
+            t_peak,
+            m_peak,
+            m15,
+            m15 - m_peak
+        )
+
+
+    # ========================================================
+    # 4. FIT THE ORIGINAL OBSERVED LIGHT CURVE
+    # ========================================================
+
+    spline, nominal = measure(mag)
+
+
+    t_peak, m_peak, m15, dm15 = nominal
+
+
+    fine_mag = spline(
+        fine_jd - origin
+    )
+
+
+    if not np.isfinite(fine_mag).all():
+
+        raise ValueError(
+            f"{band}: invalid fitted light curve."
+        )
+
+
+    # --------------------------------------------------------
+    # Check whether the fitted peak is at a boundary.
+    # --------------------------------------------------------
+
+    edge = (
+        t_peak == start
+        or t_peak == end
+    )
+
+
+    # Calculate the observation gaps around the fitted
+    # peak and day-15 measurement.
+
+    peak_gap = bracketing_gap(
+        jd,
+        t_peak
+    )
+
+    day15_gap = bracketing_gap(
+        jd,
+        t_peak + 15
+    )
+
+
+    print(
+        f"Peak JD = {t_peak:.5f}, "
+        f"peak mag = {m_peak:.5f}, "
+        f"Δm15 = {dm15:.5f}"
+    )
+
+    print(
+        "Observation gaps around peak and day 15: "
+        f"{peak_gap:.3f}, {day15_gap:.3f} days"
+    )
+
+
+    if edge:
+
+        print(
+            "REVIEW: fitted peak lies on the "
+            "search boundary."
+        )
+
+
+    if not np.isfinite(m15):
+
+        print(
+            "REVIEW: observations end before the "
+            "fitted peak + 15 days."
+        )
+
+
+    # ========================================================
+    # PLOT THE ORIGINAL FITTED LIGHT CURVE
+    # ========================================================
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+
+
+    ax.errorbar(
+        jd,
+        mag,
+        yerr=err,
+        fmt="o",
+        capsize=3,
+        label="Observations"
+    )
+
+
+    ax.plot(
+        fine_jd,
+        fine_mag,
+        label="Weighted cubic spline"
+    )
+
+
+    # Highlight the peak-search interval.
+
+    ax.axvspan(
+        start,
+        end,
+        alpha=0.12,
+        label="Peak search"
+    )
+
+
+    # Mark the fitted peak date.
+
+    ax.axvline(
+        t_peak,
+        color="red",
+        ls="--",
+        label=f"Peak JD {t_peak:.4f}"
+    )
+
+
+    # Mark the fitted peak magnitude.
+
+    ax.axhline(
+        m_peak,
+        color="green",
+        ls="--",
+        label=f"Peak mag {m_peak:.4f}"
+    )
+
+
+    # Mark the magnitude 15 days after maximum.
+
+    if np.isfinite(m15):
+
+        ax.plot(
+            t_peak + 15,
+            m15,
+            "s",
+            color="purple",
+            label="Peak + 15 days"
+        )
+
+
+    ax.set(
+        xlabel="JD",
+        ylabel="Magnitude",
+        title=f"{SN_name}  {band} band"
+    )
+
+    ax.invert_yaxis()
+
+    ax.legend()
+
+
+    show_plot(
+        fig,
+        band,
+        "light_curve_fit"
+    )
+
+
+    # ========================================================
+    # 5. MONTE CARLO SIMULATION — 1,00,000 ITERATIONS
+    # ========================================================
+
+    # Each row will contain:
+    #
+    # Column 0: Peak JD
+    # Column 1: Peak magnitude
+    # Column 2: Magnitude at peak JD + 15
+    # Column 3: Delta m15
+
+    samples = np.full(
+        (N_MC, 4),
+        np.nan
+    )
+
+
+    # Retain the simulated magnitude of the second
+    # observation for the supplementary noise histogram.
+
+    noise = np.empty(N_MC)
+
+
+    # Retain the first ten simulated spline curves.
+
+    first_curves = []
+
+
+    failed = 0
+
+    begin = last_update = monotonic()
+
+
+    # --------------------------------------------------------
+    # MONTE CARLO LOOP
+    # --------------------------------------------------------
+
+    for i in range(N_MC):
+
+        # Perturb every magnitude using its own
+        # observational uncertainty.
+
+        simulated = mag + rng.normal(
+            0.0,
+            err
+        )
+
+
+        noise[i] = simulated[1]
+
+
+        try:
+
+            # The same weighted cubic GCV spline is fitted
+            # again to every simulated light curve.
+            #
+            # The smoothing parameter is recalculated
+            # automatically during each iteration.
+
+            curve, result = measure(simulated)
+
+
+            # Store the four measured parameters.
+
+            samples[i] = result
+
+
+            # Retain the first ten Monte Carlo curves.
+
+            if i < 10:
+
+                first_curves.append(
+                    curve(fine_jd - origin)
+                )
+
+
+        except (
+            ValueError,
+            np.linalg.LinAlgError,
+            FloatingPointError
+        ) as exc:
+
+            failed += 1
+
+            if failed <= 3:
+
+                print(
+                    f"{band} draw {i + 1} failed: {exc}"
+                )
+
+
+        # ----------------------------------------------------
+        # PROGRESS INDICATOR
+        # ----------------------------------------------------
+
+        done = i + 1
+
+        now = monotonic()
+
+
+        if (
+            done in (10, N_MC)
+            or now - last_update >= 60
+        ):
+
+            minutes = (
+                (now - begin)
+                * (N_MC - done)
+                / done
+                / 60
+            )
+
+            print(
+                f"{band}: {done:,}/{N_MC:,} draws, "
+                f"~{minutes:.1f} min left",
+                flush=True
+            )
+
+            last_update = now
+
+
+    # ========================================================
+    # 6. MONTE CARLO QUALITY CHECKS
+    # ========================================================
+
+    times, peaks, day15_mags, declines = samples.T
+
+
+    # Check valid peak measurements.
+
+    valid_peak = (
+        np.isfinite(times)
+        & np.isfinite(peaks)
+    )
+
+
+    # Check valid Delta m15 measurements.
+
+    valid_delta = (
+        valid_peak
+        & np.isfinite(day15_mags)
+        & np.isfinite(declines)
+    )
+
+
+    # Count simulations without day-15 coverage.
+
+    uncovered = int(
+        np.sum(
+            valid_peak
+            & (times + 15 > jd[-1])
+        )
+    )
+
+
+    # Count simulated peaks falling on the edges
+    # of the +/-7 day search window.
+
+    edge_count = int(
+        np.sum(
+            (times == start)
+            | (times == end)
+        )
+    )
+
+
+    # --------------------------------------------------------
+    # ORIGINAL BROAD MAGNITUDE QUALITY CHECK
+    # --------------------------------------------------------
+
+    lower = mag.min() - 2.0
+
+    upper = mag.max() + 2.0
+
+
+    suspicious = (
+        (peaks < lower)
+        | (peaks > upper)
+        | (day15_mags < lower)
+        | (day15_mags > upper)
+    )
+
+
+    # Retain the original strict quality requirements.
+
+    passed = bool(
+        failed == 0
+        and uncovered == 0
+        and not suspicious.any()
+        and valid_delta.sum() >= 2
+    )
+
+
+    print(
+        f"Failed: {failed}, "
+        f"missing day 15: {uncovered}, "
+        f"suspicious: {suspicious.sum()}"
+    )
+
+    print(
+        f"Peaks on a window edge: "
+        f"{edge_count:,}/{N_MC:,}"
+    )
+
+    print("MC quality passed:", passed)
+
+
+    if not passed:
+
+        print(
+            "REVIEW: MC means and errors are blank "
+            "because a quality check failed."
+        )
+
+
+    # --------------------------------------------------------
+    # MONTE CARLO PERCENTILES
+    # --------------------------------------------------------
+
+    if valid_delta.any():
+
+        percentiles = [
+            0, 1, 5, 25, 50, 75, 95, 99, 100
+        ]
+
+        print(
+            "Δm15 percentiles:",
+            percentiles
+        )
+
+        print(
+            np.percentile(
+                declines[valid_delta],
+                percentiles
+            )
+        )
+
+
+    # ========================================================
+    # SIGMA CLIPPING AND FINAL ERROR CALCULATION
+    # ========================================================
+
+    stats = {}
+
+
+    parameters = [
+
+        (
+            "jd_max",
+            times,
+            t_peak,
+            "Peak JD",
+            "MC_peak_time_histogram"
+        ),
+
+        (
+            "mag_max",
+            peaks,
+            m_peak,
+            "Peak magnitude",
+            "MC_peak_magnitude_histogram"
+        ),
+
+        (
+            "delta_m15",
+            declines,
+            dm15,
+            "Δm15 (mag)",
+            "MC_delta_m15_histogram"
+        ),
+
+    ]
+
+
+    for name, values, original, label, suffix in parameters:
+
+        mean = std = np.nan
+
+
+        if passed:
+
+            # Apply 3-sigma clipping.
+            # Maximum number of clipping iterations = 5.
+
+            mean, _, std = sigma_clipped_stats(
+
+                values[np.isfinite(values)],
+
+                sigma=3,
+
+                maxiters=5,
+
+                cenfunc="median",
+
+                stdfunc="std",
+
+                std_ddof=0
+
+            )
+
+
+        # Store the final mean and uncertainty.
+
+        stats[f"{name}_mc_mean"] = mean
+
+        stats[f"{name}_mc_std"] = std
+
+
+        print(
+            f"{label}: {mean:.6f} ± {std:.6f}"
+        )
+
+
+        # Save and display the Monte Carlo histogram.
+
+        plot_histogram(
+            values,
+            band,
+            label,
+            suffix,
+            original,
+            mean
+        )
+
+
+    # ========================================================
+    # 7. SUPPLEMENTARY MONTE CARLO DIAGNOSTICS
+    # ========================================================
+
+    # --------------------------------------------------------
+    # PLOT THE FIRST TEN MONTE CARLO REALISATIONS
+    # --------------------------------------------------------
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+
+
+    ax.errorbar(
+        jd,
+        mag,
+        yerr=err,
+        fmt="o",
+        capsize=3,
+        label="Observations"
+    )
+
+
+    ax.axvspan(
+        start,
+        end,
+        alpha=0.12,
+        label="Peak search"
+    )
+
+
+    for line in first_curves:
+
+        ax.plot(
+            fine_jd,
+            line,
+            lw=1,
+            alpha=0.7
+        )
+
+
+    ax.set(
+        xlabel="JD",
+        ylabel="Magnitude",
+        title=f"{SN_name}  {band}  First 10 MC draws"
+    )
+
+
+    ax.invert_yaxis()
+
+    ax.legend()
+
+
+    # Display this plot without saving it.
+
+    show_plot(fig, band)
+
+
+    # --------------------------------------------------------
+    # SELECTED-OBSERVATION MAGNITUDE NOISE HISTOGRAM
+    # --------------------------------------------------------
+
+    noise_mean = noise.mean()
+
+    noise_std = noise.std(ddof=1)
+
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+
+
+    ax.hist(
+        noise,
+        bins=40,
+        density=True,
+        alpha=0.7,
+        edgecolor="black"
+    )
+
+
+    # Overlay the Gaussian distribution.
+
+    if noise_std > 0:
+
+        xx = np.linspace(
+            noise_mean - 4 * noise_std,
+            noise_mean + 4 * noise_std,
+            400
+        )
+
+        ax.plot(
+            xx,
+            norm.pdf(
+                xx,
+                noise_mean,
+                noise_std
+            ),
+            color="red"
+        )
+
+
+    ax.set(
+        xlabel="Simulated magnitude",
+        ylabel="Probability density",
+        title=(
+            f"{SN_name}  {band}  "
+            f"Second observation at JD {jd[1]:.5f}"
+        )
+    )
+
+
+    show_plot(
+        fig,
+        band,
+        "mag_noise_histogram"
+    )
+
+
+    # ========================================================
+    # 8. PREPARE RESULTS FOR THE OUTPUT CSV FILES
+    # ========================================================
+
+    # Columns shared between the main and supplementary
+    # Monte Carlo summary files.
+
+    common = {
+
+        "target": SN_name,
+
+        "band": band,
+
+        "n_observations": len(jd),
+
+        "mc_k": 3,
+
+        "mc_s": np.nan,
+
+        "n_iter": N_MC,
+
+        "peak_window_half_width_days": HALF_WINDOW,
+
+        "peak_search_start_jd": start,
+
+        "peak_search_end_jd": end,
+
+        **stats,
+
+        "mc_valid_delta_samples": int(
+            valid_delta.sum()
+        ),
+
+        "mc_failed_fits": failed,
+
+        "mc_uncovered_samples": uncovered,
+
+        "mc_suspicious_samples": int(
+            suspicious.sum()
+        ),
+
+        "mc_quality_pass": passed,
+
+        "spline_method": (
+            "weighted natural cubic, "
+            "GCV reselected per fit"
+        ),
+
+        "nominal_peak_on_window_edge": bool(edge),
+
+        "mc_peaks_on_window_edge": edge_count,
+
+        "nominal_peak_bracketing_gap_days": peak_gap,
+
+        "nominal_day15_bracketing_gap_days": day15_gap,
+
+    }
+
+
+    # --------------------------------------------------------
+    # MAIN FITTING SUMMARY
+    # --------------------------------------------------------
+
+    main = {
+
+        **common,
+
+        "n_nonfinite_required_rows_removed": removed,
+
+        "weight_reference_median_mag_err": np.median(err),
+
+        "weight_min": weights.min(),
+
+        "weight_max": weights.max(),
+
+        "initial_k": 3,
+
+        "initial_s": np.nan,
+
+        "jd_max_nominal": t_peak,
+
+        "mag_max_nominal": m_peak,
+
+        "mag_plus_15_nominal": m15,
+
+        "delta_m15_nominal": dm15,
+
+        "mc_valid_peak_samples": int(
+            valid_peak.sum()
+        ),
+
+        "supplementary_mc_k": 3,
+
+        "supplementary_mc_uses_separate_fit": False,
+
+    }
+
+
+    # --------------------------------------------------------
+    # SUPPLEMENTARY MONTE CARLO SUMMARY
+    # --------------------------------------------------------
+
+    supplementary = {
+
+        **common,
+
+        "noise_obs_index_zero_based": 1,
+
+        "noise_obs_jd": jd[1],
+
+        "noise_obs_mag": mag[1],
+
+        "mag_noise_mean": noise_mean,
+
+        "mag_noise_std": noise_std,
+
+        "mc_source": "same draws as main GCV fit",
+
+    }
+
+
+    # --------------------------------------------------------
+    # RETAIN ALL MONTE CARLO SAMPLES IN MEMORY
+    # --------------------------------------------------------
+
+    raw = pd.DataFrame({
+
+        "iteration": np.arange(
+            1,
+            N_MC + 1
+        ),
+
+        "jd_max_sim": times,
+
+        "mag_max_sim": peaks,
+
+        "mag_plus_15_sim": day15_mags,
+
+        "delta_m15_sim": declines,
+
+        "mag_noise_selected_obs": noise,
+
+        "band": band,
+
+        "mc_k": 3,
+
+        "mc_s": np.nan,
+
+    })
+
+
+    return main, supplementary, raw
+
+
+# ============================================================
+# 9. RUN THE FITTING FOR ALL AVAILABLE FILTERS
+# ============================================================
+
+results = [
+    fit_band(band)
+    for band in bands
+]
+
+
+# ============================================================
+# CREATE THE FINAL DATAFRAMES
+# ============================================================
+
+summary_df = pd.DataFrame(
+    [r[0] for r in results]
+)
+
+
+supplementary_mc_summary_df = pd.DataFrame(
+    [r[1] for r in results]
+)
+
+
+all_mc_samples_df = pd.concat(
+    [r[2] for r in results],
+    ignore_index=True
+)
+
+# ============================================================
+# RETAIN ONLY IMPORTANT COLUMNS IN FINAL CSV FILES
+# ============================================================
+
+final_columns = [
+
+    # Supernova information
+    "target",
+    "band",
+
+    # Peak Julian Date and uncertainty
+    "jd_max_mc_mean",
+    "jd_max_mc_std",
+
+    # Peak apparent magnitude and uncertainty
+    "mag_max_mc_mean",
+    "mag_max_mc_std",
+
+    # Delta m15 and uncertainty
+    "delta_m15_mc_mean",
+    "delta_m15_mc_std",
+
+    # Important quality checks
+    "mc_quality_pass",
+    "nominal_peak_on_window_edge",
+    "mc_peaks_on_window_edge"
+
+]
+
+
+# Select important columns for the main summary.
+
+summary_df = summary_df[final_columns].copy()
+
+
+# Select important columns for the supplementary MC summary.
+
+supplementary_mc_summary_df = (
+    supplementary_mc_summary_df[final_columns].copy()
+)
+
+# ============================================================
+# SAVE THE TWO ORIGINAL SUMMARY CSV FILES
+# ============================================================
+
+main_summary_csv = os.path.join(
+    output_dir,
+    f"{SN_name}_all_bands_fit_summary.csv"
+)
+
+
+supplementary_summary_csv = os.path.join(
+    output_dir,
+    f"{SN_name}_supplementary_MC_summary.csv"
+)
+
+
+summary_df.to_csv(
+    main_summary_csv,
+    index=False
+)
+
+
+supplementary_mc_summary_df.to_csv(
+    supplementary_summary_csv,
+    index=False
+)
+
+
+# ============================================================
+# DISPLAY FINAL RESULTS
+# ============================================================
+
+print("\nSaved:", main_summary_csv)
+
+print("Saved:", supplementary_summary_csv)
+
+print("PNG files saved:", len(SAVED_PNG_FILES))
+
+
+print(
+    "WEIGHTED SPLINE + MONTE CARLO ANALYSIS FINISHED"
+)
+
+
+print(
+
+    summary_df[[
+
+        "band",
+
+        "jd_max_mc_mean",
+
+        "jd_max_mc_std",
+
+        "mag_max_mc_mean",
+
+        "mag_max_mc_std",
+
+        "delta_m15_mc_mean",
+
+        "delta_m15_mc_std",
+
+        "mc_quality_pass",
+
+        "nominal_peak_on_window_edge",
+
+        "mc_peaks_on_window_edge"
+
+    ]].to_string(index=False)
+
+)
